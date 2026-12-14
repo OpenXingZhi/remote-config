@@ -1,9 +1,9 @@
 plugins {
-    kotlin("jvm") version "1.9.21" apply false
+    kotlin("jvm") version "2.4.20" apply false
 }
 
 group = "com.xingzhi"
-version = providers.gradleProperty("version").orElse("2.0.1").get()
+version = providers.gradleProperty("version").orElse("2.1.0").get()
 
 allprojects {
     group = rootProject.group
