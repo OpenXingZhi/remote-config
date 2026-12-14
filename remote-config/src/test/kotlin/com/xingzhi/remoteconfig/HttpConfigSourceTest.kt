@@ -1,6 +1,7 @@
 package com.xingzhi.remoteconfig
 
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -13,28 +14,34 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.jupiter.api.Test
 
 class HttpConfigSourceTest {
     @Test
     fun `follows a cross-path 302 and returns the YAML body`() = runTest {
         MockWebServer().use { server ->
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(302)
-                    .addHeader("Location", "/final.yml")
-                    .setBody("<a href=\"/final.yml\">Found</a>."),
-            )
-            server.enqueue(MockResponse().setBody("revision: 1\n"))
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(302)
-                    .addHeader("Location", "/final.yml.asc")
-                    .setBody("<a href=\"/final.yml.asc\">Found</a>."),
-            )
-            server.enqueue(MockResponse().setBody("-----BEGIN PGP SIGNATURE-----\n"))
+            server.respond { path ->
+                when {
+                    path.endsWith("/final.yml.asc") ->
+                        MockResponse().setBody("-----BEGIN PGP SIGNATURE-----\n")
+                    path.endsWith(".yml.asc") ->
+                        MockResponse()
+                            .setResponseCode(302)
+                            .addHeader("Location", "/final.yml.asc")
+                            .setBody("<a href=\"/final.yml.asc\">Found</a>.")
+                    path.endsWith("/final.yml") ->
+                        MockResponse().setBody("revision: 1\n")
+                    else ->
+                        MockResponse()
+                            .setResponseCode(302)
+                            .addHeader("Location", "/final.yml")
+                            .setBody("<a href=\"/final.yml\">Found</a>.")
+                }
+            }
 
             val source = HttpConfigSource(
                 contentUri = { URI(server.url("$it.yml").toString()) },
@@ -55,7 +62,7 @@ class HttpConfigSourceTest {
     @Test
     fun `HTTP 404 is NotFound without putting the URL in the exception message`() = runTest {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
+            server.respond { MockResponse().setResponseCode(404).setBody("Not Found") }
 
             val source = HttpConfigSource(
                 contentUri = { URI(server.url("$it.yml").toString()) },
@@ -75,8 +82,13 @@ class HttpConfigSourceTest {
     @Test
     fun `HTTP 404 on the signature file is SignatureNotFound`() = runTest {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setBody("revision: 1\n"))
-            server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
+            server.respond { path ->
+                if (path.endsWith(".asc")) {
+                    MockResponse().setResponseCode(404).setBody("Not Found")
+                } else {
+                    MockResponse().setBody("revision: 1\n")
+                }
+            }
 
             val source = HttpConfigSource(
                 contentUri = { URI(server.url("$it.yml").toString()) },
@@ -96,7 +108,13 @@ class HttpConfigSourceTest {
     @Test
     fun `non-404 HTTP failures become FetchFailed and preserve technical cause`() = runTest {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setResponseCode(503).setBody("unavailable"))
+            server.respond { path ->
+                if (path.endsWith(".asc")) {
+                    MockResponse().setBody("sig")
+                } else {
+                    MockResponse().setResponseCode(503).setBody("unavailable")
+                }
+            }
 
             val source = HttpConfigSource(
                 contentUri = { URI(server.url("$it.yml").toString()) },
@@ -108,6 +126,37 @@ class HttpConfigSourceTest {
             }
 
             assertTrue(error.cause?.message.orEmpty().contains("503"))
+        }
+    }
+
+    @Test
+    fun `fetches the document and signature concurrently`() = runBlocking {
+        val startedNanos = ConcurrentHashMap<String, Long>()
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    startedNanos[path] = System.nanoTime()
+                    Thread.sleep(300)
+                    return if (path.endsWith(".asc")) {
+                        MockResponse().setBody("sig\n")
+                    } else {
+                        MockResponse().setBody("revision: 1\n")
+                    }
+                }
+            }
+            val source = HttpConfigSource(
+                contentUri = { URI(server.url("$it.yml").toString()) },
+                signatureUri = { URI(server.url("$it.yml.asc").toString()) },
+            )
+
+            val snapshot = source.fetch("device")
+
+            assertEquals("revision: 1\n", snapshot.content.decodeToString())
+            assertEquals("sig\n", snapshot.signature?.decodeToString())
+            val starts = startedNanos.values.sorted()
+            assertEquals(2, starts.size)
+            assertTrue(starts[1] - starts[0] < 250_000_000L)
         }
     }
 
@@ -158,5 +207,12 @@ class OkHttpFetcherTest {
 
             assertTrue(error.message!!.contains("404"))
         }
+    }
+}
+
+private fun MockWebServer.respond(handler: (String) -> MockResponse) {
+    dispatcher = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse =
+            handler(request.path.orEmpty())
     }
 }

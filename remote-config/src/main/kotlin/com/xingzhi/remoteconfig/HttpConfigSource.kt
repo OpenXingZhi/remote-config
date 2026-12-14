@@ -10,9 +10,11 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
@@ -34,12 +36,27 @@ class HttpConfigSource(
     }
 
     override suspend fun fetch(key: String): ConfigSnapshot = try {
-        withContext(dispatcher) {
+        supervisorScope {
+            val content = async(dispatcher) {
+                download(contentUri(key)) { RemoteConfigException.NotFound() }
+            }
+            val signature = signatureUri?.let { resolve ->
+                async(dispatcher) {
+                    download(resolve(key)) { RemoteConfigException.SignatureNotFound() }
+                }
+            }
+            // Content decides NotFound versus a missing signature, matching the previous
+            // sequential fetch. The other request is still in flight and is only awaited.
+            val body = try {
+                content.await()
+            } catch (error: Throwable) {
+                signature?.cancel()
+                signature?.consume()
+                throw error
+            }
             ConfigSnapshot(
-                content = download(contentUri(key)) { RemoteConfigException.NotFound() },
-                signature = signatureUri?.let {
-                    download(it(key)) { RemoteConfigException.SignatureNotFound() }
-                },
+                content = body,
+                signature = signature?.await(),
             )
         }
     } catch (error: CancellationException) {
@@ -52,6 +69,14 @@ class HttpConfigSource(
 
     private suspend fun download(uri: URI, onMissing: () -> Throwable): ByteArray =
         awaitBytes(callFactory, uri, maxResponseBytes, onMissing)
+
+    private suspend fun Deferred<ByteArray>.consume() {
+        try {
+            await()
+        } catch (_: Throwable) {
+            // The content failure is the one callers see.
+        }
+    }
 
     companion object {
         const val DEFAULT_MAX_RESPONSE_BYTES: Int = 4 * 1024 * 1024
